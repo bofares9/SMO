@@ -1,0 +1,91 @@
+name: Build SamooApp IPA
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Prepare project
+        run: |
+          if [ -f SamooApp.zip ]; then unzip -oq SamooApp.zip; fi
+          spec=$(find . -name project.yml -not -path './.github/*' -not -path '*/__MACOSX/*' | head -n 1)
+          if [ -z "$spec" ]; then echo "::error::لم يتم العثور على SamooApp.zip أو project.yml في المستودع"; exit 1; fi
+          echo "APP_DIR=$(cd "$(dirname "$spec")" && pwd)" >> "$GITHUB_ENV"
+
+      - name: Select newest stable Xcode
+        run: |
+          xcode=$(ls -d /Applications/Xcode*.app | grep -viE 'beta|_rc|release_candidate' | sort -V | tail -n 1)
+          if [ -n "$xcode" ]; then sudo xcode-select -s "$xcode/Contents/Developer"; fi
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Test file engine
+        run: |
+          cd "$APP_DIR"
+          clang -std=gnu11 Tests/core_test.c Sources/Core/CSamoo/*.c -lz -o /tmp/core_test
+          /tmp/core_test
+
+      - name: Download Cairo font
+        run: |
+          cd "$APP_DIR/Resources/Fonts"
+          curl -fsSL --retry 3 -o Cairo.ttf "https://raw.githubusercontent.com/google/fonts/main/ofl/cairo/Cairo%5Bslnt%2Cwght%5D.ttf" \
+            || { rm -f Cairo.ttf; echo "::warning::تعذر تنزيل خط Cairo، وسيستخدم التطبيق خط النظام"; }
+          ls -la
+
+      - name: Generate Xcode project
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+        run: |
+          command -v xcodegen >/dev/null || brew install xcodegen
+          cd "$APP_DIR"
+          xcodegen generate
+
+      - name: Build
+        run: |
+          cd "$APP_DIR"
+          set -o pipefail
+          xcodebuild -project SamooApp.xcodeproj -scheme SamooApp -configuration Release \
+            -destination 'generic/platform=iOS' -derivedDataPath build \
+            CURRENT_PROJECT_VERSION="$GITHUB_RUN_NUMBER" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            build 2>&1 | tee "$RUNNER_TEMP/build.log" | grep -E "error:|warning: unre|BUILD" || true
+          if [ ! -d build/Build/Products/Release-iphoneos/SamooApp.app ]; then
+            {
+              echo "### أخطاء البناء"
+              echo '```'
+              grep -E "error:" "$RUNNER_TEMP/build.log" | sort -u | head -n 60
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
+      - name: Package IPA
+        run: |
+          cd "$RUNNER_TEMP"
+          rm -rf Payload && mkdir Payload
+          cp -R "$APP_DIR/build/Build/Products/Release-iphoneos/SamooApp.app" Payload/
+          zip -qry SamooApp.ipa Payload
+          ls -la SamooApp.ipa
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SamooApp
+          path: ${{ runner.temp }}/SamooApp.ipa
+
+      - name: Upload build log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: ${{ runner.temp }}/build.log
+          if-no-files-found: ignore
